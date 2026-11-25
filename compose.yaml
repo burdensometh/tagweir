@@ -1,0 +1,155 @@
+
+x-app-env: &app-env
+  TAGWEIR_DB: ${TAGWEIR_DB:-postgres://tagweir:tagweir-fixture@postgres:5432/tagweir?sslmode=disable}
+  TAGWEIR_AMQP: ${TAGWEIR_AMQP:-amqp://tagweir:tagweir-fixture@rabbitmq:5672/}
+  TAGWEIR_QUEUE: ${TAGWEIR_QUEUE:-tagweir.events}
+  TAGWEIR_CURSOR_KEY: ${TAGWEIR_CURSOR_KEY:-tagweir-local-fixture-cursor-key}
+  TAGWEIR_BACKFILL_INTERVAL: ${TAGWEIR_BACKFILL_INTERVAL:-100ms}
+  TAGWEIR_WRITER_TOKEN: ${TAGWEIR_WRITER_TOKEN:-}
+  TAGWEIR_CONTROL_TOKEN: ${TAGWEIR_CONTROL_TOKEN:-}
+  TAGWEIR_URL: http://api:8080
+  GOMAXPROCS: "2"
+
+x-app: &app
+  image: ${TAGWEIR_IMAGE:-tagweir-local:dev}
+  pull_policy: never
+  environment: *app-env
+  networks: [tagweir]
+  cpus: 0.75
+  mem_limit: 192m
+  pids_limit: 64
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  init: true
+  stop_grace_period: 15s
+
+x-args: &build-args
+  GO_IMAGE: ${TAGWEIR_GO_IMAGE:-golang:1.24.2-bookworm}
+  MODULE_PROXY: ${TAGWEIR_MODULE_PROXY:-https://proxy.golang.org,direct}
+
+services:
+  postgres:
+    image: ${TAGWEIR_PG_IMAGE:-postgres:16-alpine}
+    environment:
+      POSTGRES_USER: tagweir
+      POSTGRES_PASSWORD: ${TAGWEIR_PG_PASSWORD:-tagweir-fixture}
+      POSTGRES_DB: tagweir
+    command: ["postgres", "-c", "max_connections=80", "-c", "shared_buffers=32MB"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tagweir -d tagweir"]
+      interval: 2s
+      timeout: 3s
+      retries: 35
+    volumes: ["ledger:/var/lib/postgresql/data"]
+    networks: [tagweir]
+    cpus: 1.0
+    mem_limit: 384m
+    pids_limit: 120
+
+  rabbitmq:
+    image: ${TAGWEIR_RABBIT_IMAGE:-rabbitmq:3.13-alpine}
+    environment:
+      RABBITMQ_DEFAULT_USER: tagweir
+      RABBITMQ_DEFAULT_PASS: ${TAGWEIR_RABBIT_PASSWORD:-tagweir-fixture}
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+S 2:2 +A 4"
+      RABBITMQ_CTL_ERL_ARGS: "+S 1:1 +A 2"
+    hostname: rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 4s
+      timeout: 8s
+      retries: 35
+    volumes: ["broker:/var/lib/rabbitmq"]
+    networks: [tagweir]
+    cpus: 1.0
+    mem_limit: 512m
+    pids_limit: 180
+
+  migrate:
+    <<: *app
+    command: ["migrate"]
+    profiles: ["admin"]
+
+  api:
+    <<: *app
+    build:
+      context: .
+      args: *build-args
+    environment:
+      <<: *app-env
+      TAGWEIR_URL: http://127.0.0.1:8080
+    command: ["server"]
+    healthcheck:
+      test: ["CMD", "/tagweir", "health"]
+      interval: 2s
+      timeout: 4s
+      retries: 35
+
+  backfill:
+    <<: *app
+    command: ["backfill"]
+
+  publisher:
+    <<: *app
+    command: ["publisher"]
+
+  subscriber:
+    <<: *app
+    command: ["subscriber"]
+
+  operator:
+    <<: *app
+    command: ["health"]
+    profiles: ["admin"]
+
+  writer-a:
+    <<: *app
+    environment: *app-env
+    command: ["load", "-collection", "handoff", "-artifact", "lane-a", "-writer", "lane-a", "-run", "smoke",
+              "-version-base", "10000", "-concurrency", "2", "-batch", "2", "-delay", "180ms", "-duration", "5m"]
+    profiles: ["verification"]
+
+  writer-b:
+    <<: *app
+    environment: *app-env
+    command: ["load", "-collection", "handoff", "-artifact", "lane-b", "-writer", "lane-b", "-run", "smoke",
+              "-version-base", "20000", "-concurrency", "2", "-batch", "2", "-delay", "180ms", "-duration", "5m"]
+    profiles: ["verification"]
+
+  checks:
+    build:
+      context: .
+      target: check
+      args: *build-args
+    profiles: ["verification"]
+
+  verifier:
+    image: ${TAGWEIR_CHECK_IMAGE:-python:3.12-alpine}
+    profiles: ["verification"]
+    entrypoint: ["python", "-B"]
+    command: ["/verify/public.py", "live"]
+    volumes: ["./verify:/verify:ro"]
+    environment:
+      TAGWEIR_URL: http://api:8080
+      TAGWEIR_CONTROL_TOKEN: ${TAGWEIR_CONTROL_TOKEN:-}
+      TAGWEIR_WRITER_TOKEN: ${TAGWEIR_WRITER_TOKEN:-}
+    networks: [tagweir]
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 48
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+networks:
+  tagweir:
+    internal: true
+    ipam:
+      driver: default
+      config:
+        - subnet: ${TAGWEIR_SUBNET:-10.242.146.0/27}
+
+volumes:
+  ledger:
+  broker:
