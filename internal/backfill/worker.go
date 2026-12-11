@@ -72,7 +72,11 @@ func copyPage(ctx context.Context, tx pgx.Tx, result *Page) error {
 		if record.Seq != job.Cursor+int64(i)+1 {
 			return fmt.Errorf("coverage missing at %d before %d", job.Cursor+int64(i)+1, record.Seq)
 		}
-		if err := projection.Apply(ctx, tx, record); err != nil {
+		apply := projection.Apply
+		if record.Category == ledger.CategoryRestore {
+			apply = projection.ApplyRestore
+		}
+		if err := apply(ctx, tx, record); err != nil {
 			return err
 		}
 		record.RecordedAt = record.RecordedAt.UTC()

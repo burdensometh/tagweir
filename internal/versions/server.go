@@ -274,6 +274,8 @@ func (s *Server) routes() {
 	s.register("POST "+prefix+"/artifacts", writer, s.addArtifact)
 	s.register("POST "+prefix+"/revisions", writer, s.submit)
 	s.register("GET "+prefix+"/write-receipts/{id}", writer, s.getWriteReceipt)
+	s.register("POST "+prefix+"/restores", operator, s.restore)
+	s.register("GET "+prefix+"/restore-receipts/{id}", operator, s.getRestoreReceipt)
 	s.register("GET "+prefix+"/history", open, s.history)
 	s.register("GET "+prefix+"/export", open, s.export)
 	s.register("GET "+prefix+"/artifacts/{artifact}/labels/{label}", open, s.point)

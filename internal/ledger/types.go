@@ -44,7 +44,21 @@ func IsCode(err error, code Code) bool {
 
 const MaxBatch = 100
 const MaxPage = 500
-const HistoryColumns = "collection, seq, artifact, label, version, value, deleted, author, category, previous, recorded_at"
+
+// RestoreColumns reads a revision including its restore basis. The restore
+// insert deliberately omits recorded_at so the column default applies, hence
+// the separate insert column list.
+const (
+	HistoryColumns = "collection, seq, artifact, label, version, value, deleted, author, category, previous, recorded_at"
+	RestoreColumns = "collection, seq, artifact, label, version, value, deleted, author, category, previous, basis, recorded_at"
+	restoreInsert  = "collection, seq, artifact, label, version, value, deleted, author, category, previous, basis"
+)
+
+const (
+	CategoryCurrent    = "current"
+	CategoryHistorical = "historical"
+	CategoryRestore    = "restore"
+)
 
 var identity = regexp.MustCompile("^[a-z0-9][a-z0-9._-]{0,62}$")
 
@@ -154,6 +168,7 @@ type Revision struct {
 	Author     string    `json:"author"`
 	Category   string    `json:"category"`
 	Previous   int64     `json:"previous"`
+	Basis      *int64    `json:"basis,omitempty"`
 	RecordedAt time.Time `json:"recorded_at"`
 }
 
@@ -161,6 +176,22 @@ func (r Revision) Values() []any {
 	return []any{
 		r.Collection, r.Seq, r.Artifact, r.Label, r.Version, r.Value,
 		r.Deleted, r.Author, r.Category, r.Previous, r.RecordedAt,
+	}
+}
+
+// RestoreInsertValues binds the columns in restoreInsert: recorded_at is
+// supplied by the database default, not by the caller.
+func (r Revision) RestoreInsertValues() []any {
+	return []any{
+		r.Collection, r.Seq, r.Artifact, r.Label, r.Version, r.Value,
+		r.Deleted, r.Author, r.Category, r.Previous, r.Basis,
+	}
+}
+
+func (r Revision) RestoreValues() []any {
+	return []any{
+		r.Collection, r.Seq, r.Artifact, r.Label, r.Version, r.Value,
+		r.Deleted, r.Author, r.Category, r.Previous, r.Basis, r.RecordedAt,
 	}
 }
 
@@ -177,10 +208,73 @@ func ScanRevision(s Scanner) (Revision, error) {
 	return r, err
 }
 
+func ScanRestoreRevision(s Scanner) (Revision, error) {
+	var r Revision
+	err := s.Scan(
+		&r.Collection, &r.Seq, &r.Artifact, &r.Label, &r.Version, &r.Value,
+		&r.Deleted, &r.Author, &r.Category, &r.Previous, &r.Basis, &r.RecordedAt,
+	)
+	return r, err
+}
+
 type WriteReceipt struct {
 	Key       string     `json:"key"`
 	Revisions []Revision `json:"revisions"`
 	Reused    bool       `json:"reused"`
+}
+
+// Restore is an operator command that re-establishes a label's current value
+// from a specific historical revision (or deletes the label by restoring a
+// historical tombstone). ExpectedHead guards against overwriting a newer
+// write: it holds the current label head observed when the command was built.
+type Restore struct {
+	Key          string `json:"key"`
+	Author       string `json:"author"`
+	Artifact     string `json:"artifact"`
+	Label        string `json:"label"`
+	BasisSeq     int64  `json:"basis_revision"`
+	ExpectedHead int64  `json:"expected_head"`
+}
+
+func (c Restore) Validate() error {
+	if err := ValidateID("key", c.Key); err != nil {
+		return err
+	}
+	if err := ValidateID("author", c.Author); err != nil {
+		return err
+	}
+	if err := ValidateID("artifact", c.Artifact); err != nil {
+		return err
+	}
+	if err := ValidateID("label", c.Label); err != nil {
+		return err
+	}
+	if c.BasisSeq < 1 {
+		return Fail(Invalid, "basis_revision must reference a positive revision sequence")
+	}
+	if c.ExpectedHead < 0 {
+		return Fail(Invalid, "expected_head cannot be negative")
+	}
+	return nil
+}
+
+func (c Restore) Fingerprint() (string, error) {
+	encoded, err := json.Marshal(c)
+	if err != nil {
+		return "", err
+	}
+	hash := sha256.Sum256(encoded)
+	return hex.EncodeToString(hash[:]), nil
+}
+
+// RestoreReceipt is the committed response. Basis describes the historical
+// revision the new head was copied from, so every restore result points at
+// its evidence.
+type RestoreReceipt struct {
+	Key      string   `json:"key"`
+	Revision Revision `json:"revision"`
+	Basis    Revision `json:"basis"`
+	Reused   bool     `json:"reused"`
 }
 
 type ScanFilter struct {

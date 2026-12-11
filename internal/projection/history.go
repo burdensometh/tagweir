@@ -97,8 +97,8 @@ const compareRanges = `
 	    SELECT COALESCE(l.seq,r.seq) AS seq,
 	        CASE WHEN l.seq IS NULL THEN 'extra'
 	             WHEN r.seq IS NULL THEN 'missing'
-	             WHEN ROW(l.artifact,l.label,l.version,l.value,l.deleted,l.author,l.category,l.previous,l.recorded_at)
-	                  IS DISTINCT FROM ROW(r.artifact,r.label,r.version,r.value,r.deleted,r.author,r.category,r.previous,r.recorded_at)
+	             WHEN ROW(l.artifact,l.label,l.version,l.value,l.deleted,l.author,l.category,l.previous,l.basis,l.recorded_at)
+	                  IS DISTINCT FROM ROW(r.artifact,r.label,r.version,r.value,r.deleted,r.author,r.category,r.previous,r.basis,r.recorded_at)
 	             THEN 'content' END AS kind
 	    FROM left_rows l FULL JOIN right_rows r ON l.seq=r.seq
 	)

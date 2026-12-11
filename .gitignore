@@ -4,3 +4,6 @@
 .author-probes/
 tagweir
 tagweir.exe
+
+# Local PostgreSQL-backed integration tests (need TAGWEIR_TEST_DB)
+internal/itedb/

@@ -162,7 +162,7 @@ func HistoryTable(shadow bool) string {
 func ScanHistory(ctx context.Context, q Query, shadow bool, collection string, f ScanFilter) ([]Revision, error) {
 	params := []any{collection, f.After, f.Through, f.Limit}
 	var statement strings.Builder
-	statement.WriteString("SELECT " + HistoryColumns + " FROM " + HistoryTable(shadow) +
+	statement.WriteString("SELECT " + RestoreColumns + " FROM " + HistoryTable(shadow) +
 		" WHERE collection=$1 AND seq>$2 AND seq<=$3")
 	if f.Artifact != "" {
 		params = append(params, f.Artifact)
@@ -184,7 +184,7 @@ func ScanHistory(ctx context.Context, q Query, shadow bool, collection string, f
 	defer rows.Close()
 	result := make([]Revision, 0, f.Limit)
 	for rows.Next() {
-		row, err := ScanRevision(rows)
+		row, err := ScanRestoreRevision(rows)
 		if err != nil {
 			return nil, err
 		}

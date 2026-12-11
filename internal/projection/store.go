@@ -26,7 +26,7 @@ func Apply(ctx context.Context, tx pgx.Tx, r ledger.Revision) error {
 		return err
 	}
 	if result.RowsAffected() == 0 {
-		stored, err := ledger.ScanRevision(tx.QueryRow(ctx, "SELECT "+ledger.HistoryColumns+
+		stored, err := ledger.ScanRestoreRevision(tx.QueryRow(ctx, "SELECT "+ledger.RestoreColumns+
 			" FROM shadow_revisions WHERE collection=$1 AND seq=$2", r.Collection, r.Seq))
 		if err != nil {
 			return err
@@ -49,7 +49,40 @@ func SameRevision(left, right ledger.Revision) bool {
 		left.Author == right.Author &&
 		left.Category == right.Category &&
 		left.Previous == right.Previous &&
+		pointerBasisEqual(left.Basis, right.Basis) &&
 		left.RecordedAt.Equal(right.RecordedAt)
+}
+
+func pointerBasisEqual(left, right *int64) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return *left == *right
+}
+
+// ApplyRestore mirrors a restore revision into the projection and moves the
+// shadow current head unconditionally, matching the legacy restore semantics.
+// The revision's recorded_at is already populated from the legacy insert in
+// the same transaction, so the projection keeps the identical timestamp.
+func ApplyRestore(ctx context.Context, tx pgx.Tx, r ledger.Revision) error {
+	result, err := tx.Exec(ctx, `
+		INSERT INTO shadow_revisions (`+ledger.RestoreColumns+`)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		ON CONFLICT (collection,seq) DO NOTHING`, r.RestoreValues()...)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		stored, err := ledger.ScanRestoreRevision(tx.QueryRow(ctx, "SELECT "+ledger.RestoreColumns+
+			" FROM shadow_revisions WHERE collection=$1 AND seq=$2", r.Collection, r.Seq))
+		if err != nil {
+			return err
+		}
+		if !SameRevision(r, stored) {
+			return ledger.Fail(ledger.Conflict, "projection differs at revision %d", r.Seq)
+		}
+	}
+	return ledger.AdvanceRestoreHeads(ctx, tx, true, r)
 }
 
 type View struct {
@@ -128,18 +161,30 @@ func lookup(ctx context.Context, q ledger.Query, collection string, view View, p
 			from = "(SELECT seq FROM " + versions + " WHERE collection=$1 AND artifact=$2 AND label=$3 AND version=$4)"
 			args = append(args, p.Version)
 		}
-		sql = "SELECT " + ledger.HistoryColumns + " FROM " + table + " WHERE collection=$1 AND seq=" + from
+		sql = "SELECT " + ledger.RestoreColumns + " FROM " + table + " WHERE collection=$1 AND seq=" + from
 	} else {
 		args = append(args, view.Through)
-		sql = "SELECT " + ledger.HistoryColumns + " FROM " + table +
-			" WHERE collection=$1 AND artifact=$2 AND label=$3 AND seq<=$4"
+		// At a historical cut a version-lowering restore is the effective head
+		// even though higher versions exist with smaller sequences. Rows at or
+		// after the last restore win; otherwise greatest version applies.
+		sql = `
+			SELECT ` + ledger.RestoreColumns + ` FROM (
+			    SELECT ` + ledger.RestoreColumns + `,
+			        max(seq) FILTER (WHERE category='restore') OVER (PARTITION BY label) AS last_restore
+			    FROM ` + table + `
+			    WHERE collection=$1 AND artifact=$2 AND label=$3 AND seq<=$4
+			) cut
+			WHERE last_restore IS NULL OR seq>=last_restore
+			ORDER BY version DESC,seq DESC LIMIT 1`
 		if p.Version > 0 {
+			// An exact version read always returns its own latest revision.
+			sql = "SELECT " + ledger.RestoreColumns + " FROM " + table +
+				" WHERE collection=$1 AND artifact=$2 AND label=$3 AND seq<=$4 AND version=$5" +
+				" ORDER BY version DESC,seq DESC LIMIT 1"
 			args = append(args, p.Version)
-			sql += " AND version=$5"
 		}
-		sql += " ORDER BY version DESC,seq DESC LIMIT 1"
 	}
-	r, err := ledger.ScanRevision(q.QueryRow(ctx, sql, args...))
+	r, err := ledger.ScanRestoreRevision(q.QueryRow(ctx, sql, args...))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ledger.Fail(ledger.Missing, "no revision matches this label and version")
 	}

@@ -71,12 +71,19 @@ func (s *Store) Catalog(ctx context.Context, collection, artifact string, filter
 
 func catalogRows(ctx context.Context, tx pgx.Tx, collection string, f CatalogFilter, result *Catalog) error {
 	// The outer filter discards deleted heads only after choosing a version.
-	// Filtering during the rank step would resurrect an older live value.
+	// Filtering during the rank step would resurrect an older live value. A
+	// restore that lowered the current version must win at the cut, so rows at
+	// or after the label's last restore are ranked before falling back to the
+	// ordinary greatest-version order.
 	query := `
-		SELECT ` + ledger.HistoryColumns + ` FROM (
-		    SELECT DISTINCT ON(label) ` + ledger.HistoryColumns + `
-		    FROM ` + ledger.HistoryTable(result.IsShadow()) + `
-		    WHERE collection=$1 AND artifact=$2 AND label>$3 AND starts_with(label,$4) AND seq<=$5
+		SELECT ` + ledger.RestoreColumns + ` FROM (
+		    SELECT DISTINCT ON(label) ` + ledger.RestoreColumns + ` FROM (
+		        SELECT ` + ledger.RestoreColumns + `,
+		            max(seq) FILTER (WHERE category='restore') OVER (PARTITION BY label) AS last_restore
+		        FROM ` + ledger.HistoryTable(result.IsShadow()) + `
+		        WHERE collection=$1 AND artifact=$2 AND label>$3 AND starts_with(label,$4) AND seq<=$5
+		    ) cut
+		    WHERE last_restore IS NULL OR seq>=last_restore
 		    ORDER BY label,version DESC,seq DESC
 		) heads WHERE $6 OR NOT deleted ORDER BY label LIMIT $7
 	`
@@ -90,7 +97,7 @@ func catalogRows(ctx context.Context, tx pgx.Tx, collection string, f CatalogFil
 			result.More = true
 			break
 		}
-		r, err := ledger.ScanRevision(rows)
+		r, err := ledger.ScanRestoreRevision(rows)
 		if err != nil {
 			return err
 		}
